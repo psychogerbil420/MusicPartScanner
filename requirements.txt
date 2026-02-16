@@ -1,0 +1,5 @@
+numpy @ file:///D:/bld/numpy_1747544591878/work/dist/numpy-2.2.6-cp310-cp310-win_amd64.whl#sha256=af66576ce916c795ffa81be9620c8138a3fda6e1713b2bf7775a630e47eca3a8
+opencv-python==4.11.0
+opencv-python-headless==4.11.0
+packaging @ file:///C:/miniconda3/conda-bld/packaging_1761049101700/work
+pillow==12.1.0
