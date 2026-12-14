@@ -23,6 +23,37 @@ BUTTON_COLOR = "#003366"
 SPACING = 10
 CONFIG_PATH = Path.home() / ".musicscanner_config.json"
 
+# Camera capture resolution. The KB-700 delivers 2592x1944 at ~30 fps with the
+# default Windows camera driver (its max, 3264x2448, only runs at ~1.7 fps).
+CAMERA_WIDTH = 2592
+CAMERA_HEIGHT = 1944
+# Page height in inches, used to set the PDF's DPI so pages come out letter-sized
+PAGE_HEIGHT_INCHES = 11
+
+# Page cleanup settings (see clean_page)
+# Must be larger than the thickest ink marks (noteheads, beams), in pixels.
+BACKGROUND_INK_SIZE = 25
+# How much to smooth the lighting estimate. Larger = only very gradual shadows are removed.
+BACKGROUND_BLUR = 25
+# Contrast: after lighting is evened out, anything darker than BLACK_POINT becomes
+# solid black and anything lighter than WHITE_POINT becomes pure white (0-255).
+# Raise WHITE_POINT if faint marks disappear; lower it if the paper looks gray or blotchy.
+BLACK_POINT = 90
+WHITE_POINT = 225
+
+# Characters Windows does not allow in file names
+INVALID_FILENAME_CHARS = '<>:"/\\|?*'
+# Names Windows reserves for devices (not allowed as a file name, with any extension)
+RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL"} | \
+    {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+CAMERA_ERROR_TEXT = (
+    "No camera found.\n\n"
+    "Check that the document camera is plugged in\n"
+    "and not being used by another program,\n"
+    "then restart this program."
+)
+
 # List of Instruments 
 last_instrument = "<None>"
 instrument_options = [
@@ -53,6 +84,43 @@ def save_last_scan_directory(path: str):
             json.dump({"last_scan_directory": path}, f)
     except Exception as e:
         print(f"Warning: Could not save config: {e}")
+
+def clean_page(gray):
+    """Even out the lighting on a grayscale page so the paper is white and the ink stays dark,
+    keeping soft grayscale edges."""
+    # Estimate the paper's brightness everywhere: a max filter wipes out the dark ink,
+    # then a blur smooths what's left into a lighting map of the page.
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (BACKGROUND_INK_SIZE, BACKGROUND_INK_SIZE))
+    background = cv2.dilate(gray, kernel)
+    background = cv2.GaussianBlur(background, (0, 0), BACKGROUND_BLUR)
+
+    # Dividing by the lighting map makes the paper uniformly bright, removing shadows
+    normalized = cv2.divide(gray, background, scale=255)
+
+    # Stretch contrast: BLACK_POINT -> black, WHITE_POINT -> white
+    scale = 255.0 / (WHITE_POINT - BLACK_POINT)
+    return cv2.convertScaleAbs(normalized, alpha=scale, beta=-BLACK_POINT * scale)
+
+def filename_problem(name: str):
+    """Return a message describing what's wrong with a file name, or None if it's OK."""
+    bad_chars = [c for c in INVALID_FILENAME_CHARS if c in name]
+    if any(ord(c) < 32 for c in name):
+        bad_chars.append("(control characters)")
+    if bad_chars:
+        return (
+            "The file name can't contain these characters:\n\n"
+            f"    {'   '.join(bad_chars)}\n\n"
+            "Please remove them and try again."
+        )
+
+    base = name[:-4] if name.lower().endswith(".pdf") else name
+    if base.split(".")[0].strip().upper() in RESERVED_FILENAMES:
+        return (
+            f'"{base}" is a name reserved by Windows and can\'t be used as a file name.\n\n'
+            "Please choose a different name."
+        )
+
+    return None
 
 def show_startup_screen():
     global last_instrument
@@ -151,7 +219,15 @@ def show_startup_screen():
 
     # OK and Cancel buttons
     def on_ok():
+        global last_instrument
         name = file_name_var.get().strip()
+        problem = filename_problem(name)
+        if problem:
+            messagebox.showerror("Invalid File Name", problem, parent=popup)
+            return  # keep the popup open so the name can be corrected
+        typed_dir = scan_dir_var.get().strip()
+        if typed_dir:
+            save_last_scan_directory(typed_dir)  # remember a typed-in folder, not just a browsed one
         if name:
             file_entry.delete(0, tk.END)
             file_entry.insert(0, name)
@@ -175,6 +251,12 @@ def scan_now():
     global latest_frame
 
     if latest_frame is None:
+        messagebox.showwarning(
+            "No Camera Image",
+            "There's no picture from the camera to scan.\n\n"
+            "Check that the document camera is plugged in and not being "
+            "used by another program, then restart this program."
+        )
         return
 
     # Rotate to portrait orientation
@@ -183,30 +265,30 @@ def scan_now():
     # Convert to grayscale
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    # Convert grayscale to binary black & white using threshold
-    _, bw = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
+    # Even out lighting and make the paper white
+    cleaned = clean_page(gray)
 
     # Convert to PIL image for storage and display
-    bw_image = Image.fromarray(bw)
+    page_image = Image.fromarray(cleaned)
 
     # Save to list
-    scanned_images.append(bw_image)
+    scanned_images.append(page_image)
 
     # Resize for display (maintaining aspect ratio)
     canvas_width = 700
     canvas_height = 900
-    bw_w, bw_h = bw_image.size
-    bw_aspect = bw_w / bw_h
+    img_w, img_h = page_image.size
+    img_aspect = img_w / img_h
     canvas_aspect = canvas_width / canvas_height
 
-    if bw_aspect > canvas_aspect:
+    if img_aspect > canvas_aspect:
         new_width = canvas_width
-        new_height = int(canvas_width / bw_aspect)
+        new_height = int(canvas_width / img_aspect)
     else:
         new_height = canvas_height
-        new_width = int(canvas_height * bw_aspect)
+        new_width = int(canvas_height * img_aspect)
 
-    resized = bw_image.resize((new_width, new_height))
+    resized = page_image.resize((new_width, new_height))
     imgtk = ImageTk.PhotoImage(resized)
 
     # Clear and display on image canvas
@@ -241,16 +323,16 @@ def undo_last_page():
         # Resize to fit canvas while maintaining aspect ratio
         canvas_width = 700
         canvas_height = 900
-        bw_w, bw_h = latest_image.size
-        bw_aspect = bw_w / bw_h
+        img_w, img_h = latest_image.size
+        img_aspect = img_w / img_h
         canvas_aspect = canvas_width / canvas_height
 
-        if bw_aspect > canvas_aspect:
+        if img_aspect > canvas_aspect:
             new_width = canvas_width
-            new_height = int(canvas_width / bw_aspect)
+            new_height = int(canvas_width / img_aspect)
         else:
             new_height = canvas_height
-            new_width = int(canvas_height * bw_aspect)
+            new_width = int(canvas_height * img_aspect)
 
         resized = latest_image.resize((new_width, new_height))
         imgtk = ImageTk.PhotoImage(resized)
@@ -313,7 +395,12 @@ def save_file_and_start_new():
         messagebox.showerror("Missing Folder", "No output folder selected.")
         return
 
-    os.makedirs(output_dir, exist_ok=True)
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError as e:
+        messagebox.showerror("Folder Problem", f"Couldn't create the folder:\n{output_dir}\n\n{e}")
+        return
+    save_last_scan_directory(output_dir)  # remember the folder even if it was typed in
 
     # 3. Get file name
     file_name = file_entry.get().strip()
@@ -324,6 +411,14 @@ def save_file_and_start_new():
         )
         if not file_name:
             return  # User cancelled
+        file_name = file_name.strip()
+
+    # Check for characters Windows won't allow in a file name
+    problem = filename_problem(file_name)
+    if problem:
+        messagebox.showerror("Invalid File Name", problem)
+        file_entry.focus_set()
+        return
 
     # 4. Ensure .pdf extension
     if not file_name.lower().endswith(".pdf"):
@@ -333,15 +428,17 @@ def save_file_and_start_new():
     output_path = os.path.join(output_dir, file_name)
 
     try:
-        # 6. Convert grayscale images to RGB (required for PDF)
-        pdf_pages = [img.convert("RGB") for img in scanned_images]
+        # 6. Pages are saved as grayscale (smaller files than color)
+        pdf_pages = scanned_images
 
-        # 7. Save PDF
+        # 7. Save PDF. DPI is based on the image height so the page is ~11" tall
+        # in the PDF (e.g. 2592 px / 11 in = ~236 DPI).
+        dpi = pdf_pages[0].height / PAGE_HEIGHT_INCHES
         pdf_pages[0].save(
             output_path,
             save_all=True,
             append_images=pdf_pages[1:],
-            resolution=300
+            resolution=dpi
         )
 
         # 8. Verify file exists
@@ -391,7 +488,9 @@ page_label = tk.Label(top_frame, text="You Just Scanned Page:", fg=FG_COLOR, bg=
 page_label.pack(side=tk.LEFT)
 
 page_var = tk.IntVar()
-page_entry = tk.Entry(top_frame, textvariable=page_var, font=("Arial", 14), width=5)
+# Read-only: the count is managed by the program (typing in it could cause errors)
+page_entry = tk.Entry(top_frame, textvariable=page_var, font=("Arial", 14), width=5,
+                      state="readonly", readonlybackground="white")
 page_entry.pack(side=tk.LEFT, padx=5)
 
 # --- Main Content Frame ---
@@ -432,7 +531,7 @@ discard_button = create_button("Start Over With New File", discard_and_start_ove
 discard_button.pack(pady=(0, SPACING))
 
 # ✅ Exit stays pinned to bottom
-exit_button = create_button("Exit", root.quit, "red")
+exit_button = create_button("Exit", lambda: on_closing(), "red")  # same cleanup as closing the window
 exit_button.pack(pady=(60, 0), anchor='s', side='bottom')
 
 # --- Camera and Image Preview ---
@@ -451,6 +550,12 @@ image_canvas.create_text(250, 450, text="Press the 'Scan Now' button or F5 to sc
 
 # OpenCV VideoCapture initialization
 cap = cv2.VideoCapture(0)  # Use 0 for default webcam
+if cap.isOpened():
+    # Ask for high resolution BEFORE the first frame is read (changing it mid-stream
+    # can crash on Windows). Without this, OpenCV defaults to 640x480.
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 
 # Function to update live camera view
 def update_frame():
@@ -507,8 +612,15 @@ root.after(750, show_startup_screen)
 root.protocol("WM_DELETE_WINDOW", on_closing)
 
 root.bind("<F5>", lambda event: scan_now())
-# Start live feed loop
-update_frame()
+
+if cap.isOpened():
+    # Start live feed loop
+    update_frame()
+else:
+    # No camera: explain on screen instead of showing a blank box
+    camera_canvas.delete("all")
+    camera_canvas.create_text(CANVAS_WIDTH // 2, CANVAS_HEIGHT // 2, text=CAMERA_ERROR_TEXT,
+                              fill="#ff8080", font=("Arial", 16), justify="center")
 
 # Start the main loop
 root.mainloop()
