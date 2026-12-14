@@ -8,13 +8,16 @@ import tkinter.filedialog as filedialog
 import os
 import sys
 import subprocess
+import threading
 from pathlib import Path
 import json
 
 # Globals
 scanned_images = []  # List to hold scanned images (as PIL.Image objects)
-latest_frame = None  # Store the latest color frame for access during scan
+latest_frame = None  # Newest full-resolution color frame from the camera (used by Scan)
 cap = None           # The open camera (cv2.VideoCapture)
+camera_thread = None # Background thread that keeps latest_frame up to date
+stop_reading = threading.Event()
 
 # Constants
 BG_COLOR = "#2e2e2e"      # Dark gray background
@@ -620,41 +623,65 @@ image_canvas.pack(side=tk.LEFT, padx=(0, SPACING), pady=SPACING)
 image_canvas.create_text(canvas_width // 2, canvas_height // 2, text="Press the 'Scan Now' button\nor F5 to scan a page!",
                          fill="white", font=(FONT, 16), justify="center")
 
-def open_camera(index):
-    """Open camera number `index`, closing the current one. Shows a message if it fails."""
-    global cap, camera_index, latest_frame
+def read_camera():
+    """Background thread: read every frame as it arrives so latest_frame is always the
+    newest picture. Frames never pile up, so the preview doesn't lag and Scan gets what
+    is under the camera now. (OpenCV lets the window keep running while it decodes.)"""
+    global latest_frame
+    while not stop_reading.is_set():
+        ok, frame = cap.read()
+        if ok:
+            latest_frame = frame
+
+def close_camera():
+    if camera_thread is not None:
+        stop_reading.set()
+        camera_thread.join(timeout=2)
     if cap is not None:
         cap.release()
+
+def open_camera(index):
+    """Open camera number `index`, closing the current one. Shows a message if it fails."""
+    global cap, camera_index, latest_frame, camera_thread
+    close_camera()
     camera_index = index
     latest_frame = None  # don't scan a leftover picture from the previous camera
     cap = cv2.VideoCapture(index)
     if cap.isOpened():
         # Ask for high resolution BEFORE the first frame is read (changing it mid-stream
         # can crash on Windows). Without this, OpenCV defaults to 640x480.
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        # Compressed MJPG keeps full resolution at ~30 fps (uncompressed gets ~1 fps).
+        # It must come after the size, or the DirectShow camera driver ignores it.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        stop_reading.clear()
+        camera_thread = threading.Thread(target=read_camera, daemon=True)
+        camera_thread.start()
     else:
         # No camera: explain on screen instead of showing a blank box
         camera_canvas.delete("all")
         camera_canvas.create_text(canvas_width // 2, canvas_height // 2, text=CAMERA_ERROR_TEXT,
                                   fill="#ff8080", font=(FONT, 16), justify="center")
 
-# Function to update live camera view
+# Live camera view: show the newest frame, shrunk to preview size
+shown_frame = None
 def update_frame():
-    global latest_frame
-    ret, frame = cap.read()  # returns False if no camera is open
-    if ret:
-        latest_frame = frame.copy()
-        # Rotate frame for portrait orientation, shrink it with OpenCV (fast), then display
-        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        frame = cv2.resize(frame, fit_to_canvas(frame.shape[1], frame.shape[0]))
-        show_on_canvas(camera_canvas, Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+    global shown_frame
+    frame = latest_frame
+    if frame is not None and frame is not shown_frame:
+        shown_frame = frame
+        # Shrink first, then rotate to portrait: rotating the small picture is far cheaper
+        h, w = frame.shape[:2]
+        preview_w, preview_h = fit_to_canvas(h, w)  # size after rotating
+        small = cv2.resize(frame, (preview_h, preview_w), interpolation=cv2.INTER_AREA)
+        small = cv2.rotate(small, cv2.ROTATE_90_CLOCKWISE)
+        show_on_canvas(camera_canvas, Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
 
     camera_canvas.after(15, update_frame)
 
 def on_closing():
-    cap.release()
+    close_camera()
     root.destroy()
 
 # Delay startup screen to avoid being obscured by main layout and camera feed

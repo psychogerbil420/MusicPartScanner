@@ -17,7 +17,7 @@ python PageScannerR0.py
 ### Linux (Debian/Ubuntu)
 
 ```
-sudo apt install python3-tk python3-venv
+sudo apt install python3-tk python3-venv libgl1
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
