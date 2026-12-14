@@ -1,4 +1,5 @@
 import cv2
+import numpy as np
 from PIL import Image, ImageTk
 import tkinter as tk
 from tkinter import ttk
@@ -40,6 +41,9 @@ BACKGROUND_BLUR = 25
 # Raise WHITE_POINT if faint marks disappear; lower it if the paper looks gray or blotchy.
 BLACK_POINT = 90
 WHITE_POINT = 225
+
+# Straightening: the largest tilt (degrees, either direction) that will be corrected
+MAX_STRAIGHTEN_ANGLE = 10
 
 # Characters Windows does not allow in file names
 INVALID_FILENAME_CHARS = '<>:"/\\|?*'
@@ -100,6 +104,43 @@ def clean_page(gray):
     # Stretch contrast: BLACK_POINT -> black, WHITE_POINT -> white
     scale = 255.0 / (WHITE_POINT - BLACK_POINT)
     return cv2.convertScaleAbs(normalized, alpha=scale, beta=-BLACK_POINT * scale)
+
+def find_page_angle(page):
+    """Find the rotation (degrees) that makes the staff lines level.
+    Tries a range of angles on a small copy of the page; when the staff lines are level,
+    each line falls in one row, so the ink count changes sharply from row to row."""
+    small = cv2.resize(page, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    # Soften slightly first: rotating blurs an image a little, so without this the
+    # unrotated (0 degree) image looks artificially sharp and always wins
+    small = cv2.GaussianBlur(small, (0, 0), 1.5)
+    ink = 255 - small  # ink becomes bright so it counts in the row sums
+    h, w = ink.shape
+    center = (w / 2, h / 2)
+    # Only measure the middle of the image, so the camera frame's edges (desk, page edge)
+    # and the corners exposed by rotation don't affect the result
+    my, mx = h // 10, w // 10
+
+    def score(angle):
+        m = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rotated = cv2.warpAffine(ink, m, (w, h), flags=cv2.INTER_LINEAR)
+        rows = rotated[my:h - my, mx:w - mx].sum(axis=1, dtype=np.float64)
+        return np.sum(np.diff(rows) ** 2)
+
+    # Coarse search, then a fine search around the best coarse angle
+    coarse = np.arange(-MAX_STRAIGHTEN_ANGLE, MAX_STRAIGHTEN_ANGLE + 0.01, 0.5)
+    best = max(coarse, key=score)
+    fine = np.arange(best - 0.5, best + 0.51, 0.05)
+    return float(max(fine, key=score))
+
+def straighten_page(page):
+    """Rotate the page so the staff lines are level. Corners exposed by rotation are filled white."""
+    angle = find_page_angle(page)
+    if abs(angle) < 0.05:
+        return page  # already level
+    h, w = page.shape
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+    return cv2.warpAffine(page, m, (w, h), flags=cv2.INTER_CUBIC,
+                          borderMode=cv2.BORDER_CONSTANT, borderValue=255)
 
 def filename_problem(name: str):
     """Return a message describing what's wrong with a file name, or None if it's OK."""
@@ -267,6 +308,10 @@ def scan_now():
 
     # Even out lighting and make the paper white
     cleaned = clean_page(gray)
+
+    # Level the staff lines, if turned on
+    if straighten_var.get():
+        cleaned = straighten_page(cleaned)
 
     # Convert to PIL image for storage and display
     page_image = Image.fromarray(cleaned)
@@ -519,6 +564,14 @@ scan_button.pack(pady=(0, SPACING))
 # ✅ New "Undo Page" button (normal size)
 undo_button = create_button("Undo a Page", undo_last_page, BUTTON_COLOR)
 undo_button.pack(pady=(0, SPACING))
+
+# Option to turn off automatic straightening if it causes problems
+straighten_var = tk.BooleanVar(value=True)
+straighten_check = tk.Checkbutton(button_frame, text="Straighten page in software",
+                                  variable=straighten_var, font=("Arial", 12),
+                                  fg=FG_COLOR, bg=BG_COLOR, selectcolor=BG_COLOR,
+                                  activebackground=BG_COLOR, activeforeground=FG_COLOR)
+straighten_check.pack(anchor='w', pady=(0, SPACING))
 
 # ✅ Add extra spacing before "destructive" buttons
 save_button = create_button("Save File and Start New", save_file_and_start_new, BUTTON_COLOR)
