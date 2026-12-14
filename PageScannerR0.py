@@ -6,18 +6,26 @@ from tkinter import ttk
 from tkinter import messagebox, simpledialog
 import tkinter.filedialog as filedialog
 import os
+import sys
+import subprocess
 from pathlib import Path
 import json
 
 # Globals
 scanned_images = []  # List to hold scanned images (as PIL.Image objects)
 latest_frame = None  # Store the latest color frame for access during scan
+cap = None           # The open camera (cv2.VideoCapture)
 
 # Constants
 BG_COLOR = "#2e2e2e"      # Dark gray background
 FG_COLOR = "#ffffff"      # White text
-CANVAS_WIDTH = 700
-CANVAS_HEIGHT = 900
+# Tk always provides Helvetica: on Windows it is Arial, on Linux the system sans font
+FONT = "Helvetica"
+# Screen height not available to the preview boxes (title bar, taskbar, file name row, margins).
+# The preview boxes get the rest, so the window fits on any screen size or display scaling.
+SCREEN_HEIGHT_RESERVED = 180
+# Preview boxes are this shape (width / height), close to a portrait letter page
+CANVAS_ASPECT = 7 / 9
 BUTTON_WIDTH = 25
 BUTTON_HEIGHT = 2
 BUTTON_COLOR = "#003366"  
@@ -54,8 +62,9 @@ RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL"} | \
 CAMERA_ERROR_TEXT = (
     "No camera found.\n\n"
     "Check that the document camera is plugged in\n"
-    "and not being used by another program,\n"
-    "then restart this program."
+    "and not being used by another program.\n\n"
+    "If this computer has more than one camera, pick a\n"
+    "different Camera # in the Start New File window."
 )
 
 # List of Instruments 
@@ -67,27 +76,46 @@ instrument_options = [
     "Bass", "Guitar", "Piano", "Drums"
 ]
 
-def get_default_scan_directory():
-    # Try loading from config first
-    if CONFIG_PATH.exists():
-        try:
-            with open(CONFIG_PATH, "r") as f:
-                config = json.load(f)
-                saved_dir = config.get("last_scan_directory")
-                if saved_dir and Path(saved_dir).exists():
-                    return Path(saved_dir)
-        except Exception:
-            pass  # fall back to Desktop if something's wrong
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}  # missing or damaged config: use defaults
 
-    # Fall back to Desktop/MusicScans
-    return Path.home() / "Desktop" / "MusicScans"
-
-def save_last_scan_directory(path: str):
+def save_config(**changes):
+    config = load_config()
+    config.update(changes)
     try:
         with open(CONFIG_PATH, "w") as f:
-            json.dump({"last_scan_directory": path}, f)
-    except Exception as e:
+            json.dump(config, f)
+    except OSError as e:
         print(f"Warning: Could not save config: {e}")
+
+def find_desktop():
+    """The user's real Desktop folder, even when OneDrive (Windows) or a
+    non-English locale (Linux) moves it. Falls back to the home folder."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                return Path(os.path.expandvars(winreg.QueryValueEx(key, "Desktop")[0]))
+        result = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, check=True)
+        if result.stdout.strip():
+            return Path(result.stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return Path.home()
+
+def get_default_scan_directory():
+    saved_dir = load_config().get("last_scan_directory")
+    if saved_dir and Path(saved_dir).exists():
+        return Path(saved_dir)
+    return find_desktop() / "MusicScans"
+
+def save_last_scan_directory(path: str):
+    save_config(last_scan_directory=path)
 
 def clean_page(gray):
     """Even out the lighting on a grayscale page so the paper is white and the ink stays dark,
@@ -183,7 +211,6 @@ def show_startup_screen():
     popup.lift()
     popup.attributes('-topmost', True)
     popup.after(100, lambda: popup.attributes('-topmost', False))
-    popup.geometry("550x350")
     popup.resizable(False, False)
 
     # Variables
@@ -191,6 +218,7 @@ def show_startup_screen():
     instrument_var = tk.StringVar(value=last_instrument)
     other_instrument_var = tk.StringVar()
     file_name_var = tk.StringVar()
+    camera_var = tk.IntVar(value=camera_index)
 
     def update_file_name(*args):
         title = song_title_var.get().strip()
@@ -258,6 +286,11 @@ def show_startup_screen():
 
     tk.Button(popup, text="Browse", command=browse_directory).grid(row=5, column=1, sticky='w', padx=(10, 0), pady=(0, 10))
 
+    # Camera number: 0 is usually the first camera plugged in or built in
+    tk.Label(popup, text="Camera #:", bg=BG_COLOR, fg=FG_COLOR).grid(row=6, column=0, sticky='e', **padding)
+    tk.Spinbox(popup, from_=0, to=9, textvariable=camera_var, width=5,
+               state="readonly").grid(row=6, column=1, sticky='w', **padding)
+
     # OK and Cancel buttons
     def on_ok():
         global last_instrument
@@ -266,6 +299,9 @@ def show_startup_screen():
         if problem:
             messagebox.showerror("Invalid File Name", problem, parent=popup)
             return  # keep the popup open so the name can be corrected
+        if camera_var.get() != camera_index:
+            open_camera(camera_var.get())
+            save_config(camera_index=camera_var.get())
         typed_dir = scan_dir_var.get().strip()
         if typed_dir:
             save_last_scan_directory(typed_dir)  # remember a typed-in folder, not just a browsed one
@@ -279,7 +315,7 @@ def show_startup_screen():
         popup.destroy()
 
     button_frame = tk.Frame(popup, bg=BG_COLOR)
-    button_frame.grid(row=6, column=0, columnspan=2, pady=20)
+    button_frame.grid(row=7, column=0, columnspan=2, pady=20)
 
     tk.Button(button_frame, text="OK", command=on_ok, width=10).pack(side=tk.LEFT, padx=10)
     tk.Button(button_frame, text="Cancel", command=on_cancel, width=10).pack(side=tk.LEFT, padx=10)
@@ -287,6 +323,22 @@ def show_startup_screen():
     popup.attributes('-topmost', True)  # Force it to the front
     popup.after(100, lambda: popup.attributes('-topmost', False))  # Allow other windows to come in front later
 
+
+def fit_to_canvas(width, height):
+    """Size (width, height) scaled to fit inside a preview canvas, keeping its shape."""
+    scale = min(canvas_width / width, canvas_height / height)
+    return int(width * scale), int(height * scale)
+
+def show_on_canvas(canvas, image):
+    """Draw a PIL image centered on a preview canvas, scaled to fit."""
+    size = fit_to_canvas(*image.size)
+    if image.size != size:
+        image = image.resize(size)
+    imgtk = ImageTk.PhotoImage(image)
+    canvas.delete("all")
+    canvas.create_image((canvas_width - size[0]) // 2, (canvas_height - size[1]) // 2,
+                        anchor='nw', image=imgtk)
+    canvas.imgtk = imgtk  # prevent garbage collection
 
 def scan_now():
     global latest_frame
@@ -319,29 +371,7 @@ def scan_now():
     # Save to list
     scanned_images.append(page_image)
 
-    # Resize for display (maintaining aspect ratio)
-    canvas_width = 700
-    canvas_height = 900
-    img_w, img_h = page_image.size
-    img_aspect = img_w / img_h
-    canvas_aspect = canvas_width / canvas_height
-
-    if img_aspect > canvas_aspect:
-        new_width = canvas_width
-        new_height = int(canvas_width / img_aspect)
-    else:
-        new_height = canvas_height
-        new_width = int(canvas_height * img_aspect)
-
-    resized = page_image.resize((new_width, new_height))
-    imgtk = ImageTk.PhotoImage(resized)
-
-    # Clear and display on image canvas
-    image_canvas.delete("all")
-    x_offset = (canvas_width - new_width) // 2
-    y_offset = (canvas_height - new_height) // 2
-    image_canvas.create_image(x_offset, y_offset, anchor='nw', image=imgtk)
-    image_canvas.imgtk = imgtk  # prevent garbage collection
+    show_on_canvas(image_canvas, page_image)
     # Increment the page counter
     page_var.set(page_var.get() + 1)
 
@@ -363,30 +393,7 @@ def undo_last_page():
     # Update the preview display
     if scanned_images:
         # Show the new last page in preview
-        latest_image = scanned_images[-1]
-
-        # Resize to fit canvas while maintaining aspect ratio
-        canvas_width = 700
-        canvas_height = 900
-        img_w, img_h = latest_image.size
-        img_aspect = img_w / img_h
-        canvas_aspect = canvas_width / canvas_height
-
-        if img_aspect > canvas_aspect:
-            new_width = canvas_width
-            new_height = int(canvas_width / img_aspect)
-        else:
-            new_height = canvas_height
-            new_width = int(canvas_height * img_aspect)
-
-        resized = latest_image.resize((new_width, new_height))
-        imgtk = ImageTk.PhotoImage(resized)
-
-        image_canvas.delete("all")
-        x_offset = (canvas_width - new_width) // 2
-        y_offset = (canvas_height - new_height) // 2
-        image_canvas.create_image(x_offset, y_offset, anchor='nw', image=imgtk)
-        image_canvas.imgtk = imgtk  # Prevent garbage collection
+        show_on_canvas(image_canvas, scanned_images[-1])
     else:
         # If no pages left, clear the preview
         image_canvas.delete("all")
@@ -513,7 +520,7 @@ def save_file_and_start_new():
 root = tk.Tk()
 root.title("Document Scanner Interface")
 root.configure(bg=BG_COLOR)
-root.geometry("1900x1000")
+root.geometry("+0+0")  # top-left corner; the size comes from the contents
 root.resizable(False, False)
 scan_dir_var = tk.StringVar(value=str(get_default_scan_directory()))
 
@@ -522,19 +529,19 @@ top_frame = tk.Frame(root, bg=BG_COLOR)
 top_frame.pack(side=tk.TOP, fill=tk.X, padx=SPACING, pady=SPACING)
 
 # File Name Label and Entry
-file_label = tk.Label(top_frame, text="File Name:", fg=FG_COLOR, bg=BG_COLOR, font=("Arial", 16))
+file_label = tk.Label(top_frame, text="File Name:", fg=FG_COLOR, bg=BG_COLOR, font=(FONT, 16))
 file_label.pack(side=tk.LEFT)
 
-file_entry = tk.Entry(top_frame, font=("Arial", 14), width=30)
+file_entry = tk.Entry(top_frame, font=(FONT, 14), width=30)
 file_entry.pack(side=tk.LEFT, padx=(5, 20))
 
 # Page Number Label and Entry (Integer Field)
-page_label = tk.Label(top_frame, text="You Just Scanned Page:", fg=FG_COLOR, bg=BG_COLOR, font=("Arial", 16))
+page_label = tk.Label(top_frame, text="You Just Scanned Page:", fg=FG_COLOR, bg=BG_COLOR, font=(FONT, 16))
 page_label.pack(side=tk.LEFT)
 
 page_var = tk.IntVar()
 # Read-only: the count is managed by the program (typing in it could cause errors)
-page_entry = tk.Entry(top_frame, textvariable=page_var, font=("Arial", 14), width=5,
+page_entry = tk.Entry(top_frame, textvariable=page_var, font=(FONT, 14), width=5,
                       state="readonly", readonlybackground="white")
 page_entry.pack(side=tk.LEFT, padx=5)
 
@@ -553,7 +560,7 @@ def create_button(text, command, color, height=BUTTON_HEIGHT):
                      fg='white',
                      bg=color,
                      activebackground=color,
-                     font=("Arial", 12),
+                     font=(FONT, 12),
                      width=BUTTON_WIDTH,
                      height=height)
 
@@ -568,7 +575,7 @@ undo_button.pack(pady=(0, SPACING))
 # Option to turn off automatic straightening if it causes problems
 straighten_var = tk.BooleanVar(value=True)
 straighten_check = tk.Checkbutton(button_frame, text="Straighten page in software",
-                                  variable=straighten_var, font=("Arial", 12),
+                                  variable=straighten_var, font=(FONT, 12),
                                   fg=FG_COLOR, bg=BG_COLOR, selectcolor=BG_COLOR,
                                   activebackground=BG_COLOR, activeforeground=FG_COLOR)
 straighten_check.pack(anchor='w', pady=(0, SPACING))
@@ -588,71 +595,61 @@ exit_button = create_button("Exit", lambda: on_closing(), "red")  # same cleanup
 exit_button.pack(pady=(60, 0), anchor='s', side='bottom')
 
 # --- Camera and Image Preview ---
+# Size the two preview boxes so the whole window fits on this screen. Tk reports the
+# screen size after Windows display scaling, so 125%/150% scaling is handled too.
+root.update_idletasks()  # measure the button column with this system's fonts
+canvas_height = root.winfo_screenheight() - SCREEN_HEIGHT_RESERVED
+canvas_width = int(canvas_height * CANVAS_ASPECT)
+# Width left for both boxes: screen minus button column, margins and canvas borders
+available_width = root.winfo_screenwidth() - button_frame.winfo_reqwidth() - 6 * SPACING
+if 2 * canvas_width > available_width:
+    canvas_width = available_width // 2
+    canvas_height = int(canvas_width / CANVAS_ASPECT)
+
 preview_frame = tk.Frame(main_frame, bg=BG_COLOR)
 preview_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-# Webcam Placeholder (Taller + Wider)
-camera_canvas = tk.Canvas(preview_frame, width=CANVAS_WIDTH, height=CANVAS_HEIGHT, bg="#444444", highlightthickness=1, highlightbackground="white")
+# Live camera view
+camera_canvas = tk.Canvas(preview_frame, width=canvas_width, height=canvas_height, bg="#444444", highlightthickness=1, highlightbackground="white")
 camera_canvas.pack(side=tk.LEFT, padx=(0, SPACING), pady=SPACING)
-camera_canvas.create_text(250, 450, text="Live Camera View", fill="white", font=("Arial", 20))
+camera_canvas.create_text(canvas_width // 2, canvas_height // 2, text="Live Camera View", fill="white", font=(FONT, 20))
 
-# Letter Image Placeholder (Taller + Wider)
-image_canvas = tk.Canvas(preview_frame, width=CANVAS_WIDTH, height=CANVAS_HEIGHT, bg="#666666", highlightthickness=1, highlightbackground="white")
+# Scanned page preview
+image_canvas = tk.Canvas(preview_frame, width=canvas_width, height=canvas_height, bg="#666666", highlightthickness=1, highlightbackground="white")
 image_canvas.pack(side=tk.LEFT, padx=(0, SPACING), pady=SPACING)
-image_canvas.create_text(250, 450, text="Press the 'Scan Now' button or F5 to scan a page!", fill="white", font=("Arial", 16))
+image_canvas.create_text(canvas_width // 2, canvas_height // 2, text="Press the 'Scan Now' button\nor F5 to scan a page!",
+                         fill="white", font=(FONT, 16), justify="center")
 
-# OpenCV VideoCapture initialization
-cap = cv2.VideoCapture(0)  # Use 0 for default webcam
-if cap.isOpened():
-    # Ask for high resolution BEFORE the first frame is read (changing it mid-stream
-    # can crash on Windows). Without this, OpenCV defaults to 640x480.
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+def open_camera(index):
+    """Open camera number `index`, closing the current one. Shows a message if it fails."""
+    global cap, camera_index, latest_frame
+    if cap is not None:
+        cap.release()
+    camera_index = index
+    latest_frame = None  # don't scan a leftover picture from the previous camera
+    cap = cv2.VideoCapture(index)
+    if cap.isOpened():
+        # Ask for high resolution BEFORE the first frame is read (changing it mid-stream
+        # can crash on Windows). Without this, OpenCV defaults to 640x480.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    else:
+        # No camera: explain on screen instead of showing a blank box
+        camera_canvas.delete("all")
+        camera_canvas.create_text(canvas_width // 2, canvas_height // 2, text=CAMERA_ERROR_TEXT,
+                                  fill="#ff8080", font=(FONT, 16), justify="center")
 
 # Function to update live camera view
 def update_frame():
-
     global latest_frame
-    ret, frame = cap.read()
+    ret, frame = cap.read()  # returns False if no camera is open
     if ret:
         latest_frame = frame.copy()
-        # Rotate frame for portrait orientation
+        # Rotate frame for portrait orientation, shrink it with OpenCV (fast), then display
         frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-
-        # Get canvas size
-        canvas_width = CANVAS_WIDTH
-        canvas_height = CANVAS_HEIGHT
-
-        # Get original frame size
-        h, w = frame.shape[:2]
-        frame_aspect = w / h
-        canvas_aspect = canvas_width / canvas_height
-
-        # Determine new size to preserve aspect ratio
-        if frame_aspect > canvas_aspect:
-            # Image is wider than canvas — fit to width
-            new_width = canvas_width
-            new_height = int(canvas_width / frame_aspect)
-        else:
-            # Image is taller than canvas — fit to height
-            new_height = canvas_height
-            new_width = int(canvas_height * frame_aspect)
-
-        # Resize frame
-        frame_resized = cv2.resize(frame, (new_width, new_height))
-
-        # Convert BGR to RGB
-        frame_rgb = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(frame_rgb)
-        imgtk = ImageTk.PhotoImage(image=img)
-
-        # Clear canvas and center the image
-        camera_canvas.delete("all")
-        x_offset = (canvas_width - new_width) // 2
-        y_offset = (canvas_height - new_height) // 2
-        camera_canvas.create_image(x_offset, y_offset, anchor='nw', image=imgtk)
-        camera_canvas.imgtk = imgtk  # Prevent garbage collection
+        frame = cv2.resize(frame, fit_to_canvas(frame.shape[1], frame.shape[0]))
+        show_on_canvas(camera_canvas, Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
 
     camera_canvas.after(15, update_frame)
 
@@ -666,14 +663,8 @@ root.protocol("WM_DELETE_WINDOW", on_closing)
 
 root.bind("<F5>", lambda event: scan_now())
 
-if cap.isOpened():
-    # Start live feed loop
-    update_frame()
-else:
-    # No camera: explain on screen instead of showing a blank box
-    camera_canvas.delete("all")
-    camera_canvas.create_text(CANVAS_WIDTH // 2, CANVAS_HEIGHT // 2, text=CAMERA_ERROR_TEXT,
-                              fill="#ff8080", font=("Arial", 16), justify="center")
+open_camera(load_config().get("camera_index", 0))
+update_frame()  # live feed loop; keeps running so a newly picked camera shows up
 
 # Start the main loop
 root.mainloop()
