@@ -488,6 +488,23 @@ def save_file_and_start_new():
     # 5. Build full output path
     output_path = os.path.join(output_dir, file_name)
 
+    # Don't overwrite an existing file without asking. On "No" the pages are kept
+    # and the file name is selected so a new one can be typed before saving again.
+    if os.path.exists(output_path):
+        replace = messagebox.askyesno(
+            "File Already Exists",
+            f'A file named "{file_name}" already exists in:\n{output_dir}\n\n'
+            "Do you want to replace it?\n\n"
+            "Choose No to keep your pages and type a different file name.",
+            icon="warning", default="no"
+        )
+        if not replace:
+            file_entry.delete(0, tk.END)
+            file_entry.insert(0, file_name[:-4])  # without .pdf, ready to edit
+            file_entry.focus_set()
+            file_entry.select_range(0, tk.END)
+            return
+
     try:
         # 6. Pages are saved as grayscale (smaller files than color)
         pdf_pages = scanned_images
