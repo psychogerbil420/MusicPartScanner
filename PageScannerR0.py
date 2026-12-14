@@ -27,8 +27,10 @@ FONT = "Helvetica"
 # Screen height not available to the preview boxes (title bar, taskbar, file name row, margins).
 # The preview boxes get the rest, so the window fits on any screen size or display scaling.
 SCREEN_HEIGHT_RESERVED = 180
-# Preview boxes are this shape (width / height), close to a portrait letter page
-CANVAS_ASPECT = 7 / 9
+# Frame around the preview boxes. A color that can't be confused with the paper (white),
+# the ink or the backing mat (black), so it's easy to see where the camera's view ends.
+PREVIEW_BORDER = 4
+PREVIEW_BORDER_COLOR = "#ff8c00"  # orange
 BUTTON_WIDTH = 25
 BUTTON_HEIGHT = 2
 BUTTON_COLOR = "#003366"  
@@ -39,6 +41,8 @@ CONFIG_PATH = Path.home() / ".musicscanner_config.json"
 # default Windows camera driver (its max, 3264x2448, only runs at ~1.7 fps).
 CAMERA_WIDTH = 2592
 CAMERA_HEIGHT = 1944
+# Preview boxes have the shape of the camera picture turned to portrait (width / height)
+CANVAS_ASPECT = CAMERA_HEIGHT / CAMERA_WIDTH
 # Page height in inches, used to set the PDF's DPI so pages come out letter-sized
 PAGE_HEIGHT_INCHES = 11
 
@@ -333,14 +337,16 @@ def fit_to_canvas(width, height):
     return int(width * scale), int(height * scale)
 
 def show_on_canvas(canvas, image):
-    """Draw a PIL image centered on a preview canvas, scaled to fit."""
+    """Draw a PIL image on a preview canvas, scaled to fit. The canvas takes the picture's
+    exact size, so the border sits right on the picture's edge with no background showing."""
     size = fit_to_canvas(*image.size)
     if image.size != size:
         image = image.resize(size)
+    if (int(canvas["width"]), int(canvas["height"])) != size:
+        canvas.config(width=size[0], height=size[1])
     imgtk = ImageTk.PhotoImage(image)
     canvas.delete("all")
-    canvas.create_image((canvas_width - size[0]) // 2, (canvas_height - size[1]) // 2,
-                        anchor='nw', image=imgtk)
+    canvas.create_image(0, 0, anchor='nw', image=imgtk)
     canvas.imgtk = imgtk  # prevent garbage collection
 
 def scan_now():
@@ -601,10 +607,10 @@ exit_button.pack(pady=(60, 0), anchor='s', side='bottom')
 # Size the two preview boxes so the whole window fits on this screen. Tk reports the
 # screen size after Windows display scaling, so 125%/150% scaling is handled too.
 root.update_idletasks()  # measure the button column with this system's fonts
-canvas_height = root.winfo_screenheight() - SCREEN_HEIGHT_RESERVED
+canvas_height = root.winfo_screenheight() - SCREEN_HEIGHT_RESERVED - 2 * PREVIEW_BORDER
 canvas_width = int(canvas_height * CANVAS_ASPECT)
-# Width left for both boxes: screen minus button column, margins and canvas borders
-available_width = root.winfo_screenwidth() - button_frame.winfo_reqwidth() - 6 * SPACING
+# Width left for both boxes: screen minus button column, margins and preview borders
+available_width = root.winfo_screenwidth() - button_frame.winfo_reqwidth() - 5 * SPACING - 4 * PREVIEW_BORDER
 if 2 * canvas_width > available_width:
     canvas_width = available_width // 2
     canvas_height = int(canvas_width / CANVAS_ASPECT)
@@ -612,14 +618,21 @@ if 2 * canvas_width > available_width:
 preview_frame = tk.Frame(main_frame, bg=BG_COLOR)
 preview_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
+def make_preview(bg):
+    """A preview canvas inside a colored frame (the frame is the border)."""
+    border = tk.Frame(preview_frame, bg=PREVIEW_BORDER_COLOR, padx=PREVIEW_BORDER, pady=PREVIEW_BORDER)
+    border.pack(side=tk.LEFT, anchor="n", padx=(0, SPACING), pady=SPACING)
+    canvas = tk.Canvas(border, width=canvas_width, height=canvas_height, bg=bg,
+                       highlightthickness=0, borderwidth=0)
+    canvas.pack()
+    return canvas
+
 # Live camera view
-camera_canvas = tk.Canvas(preview_frame, width=canvas_width, height=canvas_height, bg="#444444", highlightthickness=1, highlightbackground="white")
-camera_canvas.pack(side=tk.LEFT, padx=(0, SPACING), pady=SPACING)
+camera_canvas = make_preview("#444444")
 camera_canvas.create_text(canvas_width // 2, canvas_height // 2, text="Live Camera View", fill="white", font=(FONT, 20))
 
 # Scanned page preview
-image_canvas = tk.Canvas(preview_frame, width=canvas_width, height=canvas_height, bg="#666666", highlightthickness=1, highlightbackground="white")
-image_canvas.pack(side=tk.LEFT, padx=(0, SPACING), pady=SPACING)
+image_canvas = make_preview("#666666")
 image_canvas.create_text(canvas_width // 2, canvas_height // 2, text="Press the 'Scan Now' button\nor F5 to scan a page!",
                          fill="white", font=(FONT, 16), justify="center")
 
